@@ -93,7 +93,12 @@ module TSV
       when StringIO
         [file.inspect, options]
       when TSV::Parser
-        [file.options[:filename], file.options]
+        # Keep caller overrides, including source_type and result type.
+        # A source override also supplies the result default unless type
+        # was explicitly requested. Parser metadata remains unchanged.
+        parser_options = file.options.merge(options)
+        parser_options[:type] = options[:source_type] if !options[:source_type].nil? && options[:type].nil?
+        [file.options[:filename], parser_options]
       else
         [file, options]
       end

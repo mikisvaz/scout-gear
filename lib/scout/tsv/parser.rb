@@ -1,5 +1,20 @@
 require 'scout/named_array'
+require 'scout/exceptions'
 module TSV
+  TABLE_TYPES = [:single, :list, :flat, :double].freeze
+  TRAVERSAL_TYPES = [:array, :line, :matrix].freeze
+
+  # The metadata grammar is IndiferentHash's #-separated option format.
+  # Reject unknown value shapes before a parse can silently emit nil rows.
+  def self.validate_parse_type(type, source: false, traversal: false)
+    type = type.to_sym if String === type
+    return type if TABLE_TYPES.include?(type) || (traversal && TRAVERSAL_TYPES.include?(type))
+
+    role = source ? 'source' : 'result'
+    expected = (traversal ? TABLE_TYPES + TRAVERSAL_TYPES : TABLE_TYPES).join(', ')
+    raise ParameterException, "Invalid TSV #{role} type #{type.inspect}; expected #{expected}. Separate #: metadata options with '#' (not spaces)."
+  end
+
   def self.acceptable_parser_options(func = nil)
     if func.nil?
       TSV.method(:parse_line).parameters.collect{|a| a.last } +
@@ -27,6 +42,8 @@ module TSV
   end
 
   def self.parse_line(line, type: :list, key: 0, positions: nil, sep: "\t", sep2: "|", cast: nil, select: nil, field_names: nil)
+    type = type.to_sym if String === type
+    TSV.validate_parse_type(type, source: true) unless TABLE_TYPES.include?(type)
     items = line.split(sep, -1)
 
     return nil if select && ! TSV.select(items[0], items[1..-1], select, fields: field_names, type: type, sep: sep2)
@@ -77,7 +94,11 @@ module TSV
       bar = Log::ProgressBar.get_obj_bar(stream, bar) if bar
       bar.init if bar
 
+      type = TSV.validate_parse_type(type, traversal: true)
       source_type = type if source_type.nil?
+      unless TRAVERSAL_TYPES.include?(type)
+        source_type = TSV.validate_parse_type(source_type, source: true)
+      end
 
       type_swap_key = [source_type.to_s, type.to_s] * "_"
 
@@ -314,7 +335,7 @@ module TSV
 
       first_line = line
 
-      opts[:type] = opts[:type].to_sym if opts[:type]
+      opts[:type] = opts[:type].to_sym if String === opts[:type]
       opts[:cast] = opts[:cast].to_sym if opts[:cast]
 
       all_fields = [key_field] + fields if key_field && fields
@@ -352,7 +373,7 @@ module TSV
       @source_options[:filename] = file if Path.is_filename?(file)
       @source_options[:sep] = sep if @source_options[:sep].nil?
       @source_options.merge!(:key_field => @key_field, :fields => @fields)
-      @type = @source_options[:type] || type
+      @type = @source_options[:type].nil? ? type : @source_options[:type]
     end
 
     def options
@@ -376,9 +397,15 @@ module TSV
       TSV.identify_field(@key_field, @fields, name)
     end
 
-    def traverse(key_field: nil, fields: nil, filename: nil, namespace: nil,  **kwargs, &block)
-      kwargs[:type] ||=  self.source_options[:type] ||= @type
-      kwargs[:type] = kwargs[:type].to_sym if kwargs[:type]
+    # source_type controls the physical interpretation; type controls the
+    # resulting value shape. Do not mutate the declared header options.
+    def traverse(key_field: nil, fields: nil, filename: nil, namespace: nil, source_type: nil, **kwargs, &block)
+      source_type = source_type.to_sym if String === source_type
+      effective_source_type = source_type.nil? ? @source_options[:type] : source_type
+      if kwargs[:type].nil?
+        kwargs[:type] = effective_source_type.nil? ? @type : effective_source_type
+      end
+      kwargs[:type] = TSV.validate_parse_type(kwargs[:type], traversal: true)
 
       if fields
         if @fields
@@ -399,7 +426,7 @@ module TSV
         field_names = @fields
       end
 
-      kwargs[:positions] = nil if @type == :flat
+      kwargs[:positions] = nil if (source_type || @type) == :flat
 
       if key_field
         if @fields
@@ -428,7 +455,7 @@ module TSV
         kwargs[option] = value unless kwargs.include?(option)
       end
 
-      kwargs[:source_type] = @source_options[:type]
+      kwargs[:source_type] = effective_source_type
       kwargs[:data] = false if kwargs[:data].nil?
 
       if kwargs[:tsv_grep]
@@ -441,7 +468,7 @@ module TSV
       end
 
       if data
-        TSV.setup(data, @source_options.merge(:key_field => key_field_name, :fields => field_names, :type => @type))
+        TSV.setup(data, @source_options.merge(:key_field => key_field_name, :fields => field_names, :type => kwargs[:type]))
       else
         [key_field || self.key_field, fields || self.fields]
       end
@@ -474,7 +501,13 @@ module TSV
     cast = kwargs[:cast]
     cast = parser.options[:cast] if cast.nil?
     identifiers = kwargs.delete(:identifiers)
-    type = kwargs[:type] ||=  parser.options[:type] ||= :double
+    type = [kwargs[:type], kwargs[:source_type], parser.options[:type], :double].find { |value| !value.nil? }
+    type = kwargs[:type] = TSV.validate_parse_type(type, traversal: true)
+    # Validate before configuring the result table or traversing any rows.
+    unless TRAVERSAL_TYPES.include?(type)
+      source_type = [kwargs[:source_type], parser.source_options[:type], type].find { |value| !value.nil? }
+      TSV.validate_parse_type(source_type, source: true)
+    end
 
     if (data = kwargs[:data]) && data.respond_to?(:persistence_class)
       TSV.setup(data, type: type)
