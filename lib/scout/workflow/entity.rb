@@ -86,7 +86,7 @@ module EntityWorkflow
       job(task_name, *args)
     end
 
-    property property_name => property_type do |*args|
+    registered = property property_name => property_type do |*args|
       job = self.send(property_job_name, *args)
 
       job.join if job.running?
@@ -105,6 +105,10 @@ module EntityWorkflow
       Array === job ? job.collect(&:run) : job.run
     end
 
+    # The scientific definition is the task body, not the generated wrappers.
+    record_property_source(property_name, block)
+    record_property_source(property_job_name, block)
+    registered
   end
 
   def entity_task(task_name, *args, &block)

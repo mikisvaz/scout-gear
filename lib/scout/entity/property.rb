@@ -14,6 +14,17 @@ module Entity
 
     attr_accessor :persisted_methods, :properties
 
+    # Declaration locations, not the generated accessor's framework location.
+    # Keep the existing properties hash (parameter signatures) unchanged.
+    def property_sources
+      @property_sources ||= {}
+    end
+
+    def record_property_source(name, block)
+      file, line = block.source_location
+      property_sources[name] = file && File.file?(file) ? [File.expand_path(file), line] : nil
+    end
+
     def self.persist(name, obj, type, options, &block)
       return yield unless options[:persist]
       if (type == :annotation || type == :annotations) && options[:annotation_repo]
@@ -61,6 +72,7 @@ module Entity
                     end
 
       properties[name] = block.parameters
+      record_property_source(name, block)
 
       entity_class = self
       if type == :multiple

@@ -32,7 +32,7 @@ module TSV
     when Array
       (method & set).any?
     when Regexp
-      set.select{|v| v =~ method }.any?
+      set.any?{|v| !v.nil? && method.match?(v.to_s) }
     when Symbol
       set.first.send(method)
     when Numeric
@@ -96,7 +96,7 @@ module TSV
     when Regexp === method
       with_unnamed do
         through do |key, values|
-          new[key] = values if invert ^ ([key,values].flatten.select{|v| v =~ method}.any?)
+          new[key] = values if invert ^ ([key,values].flatten.any?{|v| !v.nil? && method.match?(v.to_s) })
         end
       end
     when ((String === method) || (Symbol === method))
@@ -193,7 +193,7 @@ module TSV
         with_unnamed do
           through :key, key do |key, values|
             values = [values] if type == :single
-            new[key] = self[key] if invert ^ (values.flatten.select{|v| v =~ method}.any?)
+            new[key] = self[key] if invert ^ (values.flatten.any?{|v| !v.nil? && method.match?(v.to_s) })
           end
         end
 
