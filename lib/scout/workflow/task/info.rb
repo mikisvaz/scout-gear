@@ -1,4 +1,5 @@
 require_relative 'inputs'
+require_relative '../exceptions'
 module Workflow
 
   def rec_inputs(task_name)
@@ -66,7 +67,7 @@ module Workflow
   def task_info(name)
     name = name.to_sym
     task = tasks[name]
-    raise "No '#{name}' task in '#{self.name}' Workflow" if task.nil?
+    raise TaskNotFound, "No '#{name}' task in '#{self.name}' Workflow" if task.nil?
     id = File.join(self.name, name.to_s)
     @task_info ||= {}
     @task_info[id] ||= begin

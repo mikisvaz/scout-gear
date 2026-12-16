@@ -31,7 +31,9 @@ module Task
     binding.instance_exec(*inputs, &self)
   end
 
-  def job(id = nil, provided_inputs = nil)
+  # Live callers may request a fresh Step without changing its job identity.
+  # The memory cache is content-addressed and can retain an earlier filename.
+  def job(id = nil, provided_inputs = nil, memoize = true)
 
     if Hash === provided_inputs
       IndiferentHash.setup provided_inputs
@@ -44,7 +46,7 @@ module Task
 
     memory_inputs = nil if Array === memory_inputs && memory_inputs.compact.empty?
     memory_inputs = nil if Hash === memory_inputs && memory_inputs.empty?
-    Persist.memory("Task job #{self.name}", repo: Workflow.job_cache, other: {workflow: self.workflow, task: self.name, id: id, provided_inputs: memory_inputs}) do
+    build = proc do
 
       #{{{ Provided inputs and ID
       provided_inputs, id = id, nil if (provided_inputs.nil? || provided_inputs.empty?) && (Hash === id || Array === id)
@@ -138,6 +140,9 @@ module Task
       step_provided_inputs = Hash === provided_inputs ? provided_inputs.slice(*non_default_inputs) : provided_inputs
       Step.new path.find, job_inputs, dependencies, id, non_default_inputs, step_provided_inputs, compute, overriden, &self
     end
+
+    return build.call unless memoize
+    Persist.memory("Task job #{self.name}", repo: Workflow.job_cache, other: {workflow: self.workflow, task: self.name, id: id, provided_inputs: memory_inputs}, &build)
   end
 
   def alias?
