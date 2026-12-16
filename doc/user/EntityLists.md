@@ -48,10 +48,19 @@ keys are not collapsed to a last-wins materialized TSV. Double fields contribute
 all nonempty members. Ambiguous flat fields and malformed single tables are
 rejected; `source_type` can explicitly override source interpretation. Optional
 `where` predicates are ANDed, and currently require scalar sources. Operators
-are `present`, `missing`, `eq`, `ne` (nonempty string), `gt`, `ge`, `lt`, `le`
-(finite numeric threshold). Missing never means zero and fails comparisons.
-Invalid numeric data raises an error rather than being coerced. This is not a
-full TSV query language.
+are `present`, `missing`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`. The threshold's
+type determines the comparison for all six comparison operators: a finite
+number uses the existing floating-point numeric conversion, and a nonempty
+string uses exact equality or lexical ordering of the original cell text.
+For example, `eq` with `0` matches `0.0`, but `eq` with `'0'` does not;
+`gt` with `2` matches `10`, while `gt` with `'2'` does not. Lexical ordering
+also works for consistently formatted ISO dates. Missing never means zero
+and fails all comparisons (including `ne`). Invalid numeric data raises an
+error rather than being coerced. `present` and `missing` take no value.
+
+**Compatibility:** ordering predicates previously converted numeric strings
+to numbers. Pass a number, not a quoted numeric string, to retain numeric
+ordering. This is not a full TSV query language.
 
 List creation uses GNU sort with a 16 MiB working-memory target and local spill
 files. Set operations merge sorted streams; neither requires a materialized

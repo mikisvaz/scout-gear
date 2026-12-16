@@ -369,10 +369,12 @@ module Entity
           raise ParameterException, "where[#{i}] unknown predicate operation #{op.inspect}; use present, missing, eq, ne, gt, ge, lt or le"
         end
         expected = p['value']
-        if %w[gt ge lt le].include?(op)
-          expected = numeric!(expected)
-        elsif %w[eq ne].include?(op)
-          raise ParameterException, 'eq/ne need a nonempty string value' unless String === expected && !expected.empty?
+        if %w[eq ne gt ge lt le].include?(op)
+          if Integer === expected || Float === expected
+            expected = numeric!(expected)
+          elsif !(String === expected && !expected.empty?)
+            raise ParameterException, "where[#{i}] #{op} needs a finite number (numeric comparison) or nonempty string (text comparison)"
+          end
         elsif p.key?('value')
           raise ParameterException, 'present/missing do not take a value'
         end
@@ -393,13 +395,16 @@ module Entity
       return !missing if op == 'present'
       return missing if op == 'missing'
       return false if missing
+      # The threshold type selects the comparison domain for every operator.
+      # Scalar TSV extraction supplies the original, uncast cell text.
+      value = numeric!(value) if Numeric === expected
       case op
       when 'eq' then value == expected
       when 'ne' then value != expected
-      when 'gt' then numeric!(value) > expected
-      when 'ge' then numeric!(value) >= expected
-      when 'lt' then numeric!(value) < expected
-      when 'le' then numeric!(value) <= expected
+      when 'gt' then value > expected
+      when 'ge' then value >= expected
+      when 'lt' then value < expected
+      when 'le' then value <= expected
       end
     end
   end
