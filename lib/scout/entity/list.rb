@@ -226,7 +226,8 @@ module Entity
     def self.set_operation(path, left, right, operation, replace: false)
       raise ParameterException, "Unknown set operation #{operation.inspect}" unless OPERATIONS.include?(operation.to_s)
       unless left.metadata == right.metadata
-        raise ParameterException, 'Incompatible entity identities (type, format or annotations); translate explicitly before combining lists'
+        raise ParameterException, "Incompatible entity identities: left=#{JSON.generate(left.metadata)}, " \
+          "right=#{JSON.generate(right.metadata)}. Translate explicitly before combining lists"
       end
       members = Enumerator.new do |out|
         a, b = left.each_id, right.each_id
@@ -257,21 +258,39 @@ module Entity
             sorted: true, replace: replace)
     end
 
+    # Read the identity comment of an ordinary typed list or map. A map can
+    # have any valid native TSV preamble (cast, namespace, type, etc.). The
+    # list file itself still has its stricter canonical format in #initialize.
+    # The caller is responsible for matching the identity to the key field.
+    def self.tsv_identity(source, kind: nil)
+      prefixes = case kind
+                 when nil then [METADATA, MAP_METADATA]
+                 when :list then [METADATA]
+                 when :map then [MAP_METADATA]
+                 else raise ParameterException, "Unknown entity collection kind #{kind.inspect}"
+                 end
+      Open.open(source) do |io|
+        preamble = io.gets
+        comment = io.gets
+        prefix = prefixes.find { |p| comment && comment.start_with?(p) }
+        next unless preamble && preamble.start_with?('#:') && prefix
+        meta = JSON.parse(comment.delete_prefix(prefix))
+        unless Hash === meta && meta.keys.sort == %w[annotations entity_type format]
+          raise ParameterException, 'Invalid stored entity identity'
+        end
+        identity(meta.fetch('entity_type'), format: meta.fetch('format'), annotations: meta.fetch('annotations'))
+      end
+    rescue JSON::ParserError, KeyError => e
+      raise ParameterException, "Invalid stored entity identity: #{e.message}"
+    end
+
     # Extract observed identifiers from a native, header-marked TSV. This is
     # a streaming scan of physical records, NOT a materialized last-wins TSV.
     # Double fields contribute every nonempty value; flat fields cannot be
     # addressed by name. Predicates are ANDed, scalar-only, and never coerce
     # missing or non-numeric cells to zero. No eval or user-supplied Ruby.
     def self.from_tsv(path, source, field:, type: nil, format: nil, annotations: {}, where: [], source_type: nil, replace: false)
-      stored_identity = Open.open(source) do |io|
-        preamble = io.gets
-        comment = io.gets
-        prefix = [METADATA, MAP_METADATA].find { |p| comment && comment.start_with?(p) }
-        if preamble == PREAMBLE && prefix
-          meta = JSON.parse(comment.delete_prefix(prefix))
-          identity(meta.fetch('entity_type'), format: meta.fetch('format'), annotations: meta.fetch('annotations'))
-        end
-      end
+      stored_identity = tsv_identity(source)
       Open.open(source) do |io|
         opts, key, fields, first = TSV.parse_header(io)
         raise ParameterException, 'Expected a header-marked Scout TSV' unless key && fields
@@ -335,14 +354,20 @@ module Entity
       if where.any? && ![:list, :single].include?(shape)
         raise ParameterException, 'Predicates currently require scalar TSV fields (list or single)'
       end
-      where.map do |p|
-        raise ParameterException, 'Each predicate must be an object' unless Hash === p
+      where.each_with_index.map do |p, i|
+        raise ParameterException, "where[#{i}] must be an object with field and op" unless Hash === p
         p = p.transform_keys(&:to_s)
-        raise ParameterException, 'Unknown predicate keys' unless (p.keys - %w[field op value]).empty?
+        unknown = p.keys - %w[field op value]
+        unless unknown.empty?
+          raise ParameterException, "where[#{i}] unknown predicate keys: #{unknown.map(&:inspect).join(', ')}. " \
+            'Allowed keys: field, op, value. Example: {"field":"Score","op":"gt","value":0}'
+        end
         index = names.index(p['field'])
         op = p['op']
-        raise ParameterException, "Unknown predicate field #{p['field'].inspect}" unless index
-        raise ParameterException, "Unknown predicate operation #{op.inspect}" unless %w[present missing eq ne gt ge lt le].include?(op)
+        raise ParameterException, "where[#{i}] unknown predicate field #{p['field'].inspect}; fields: #{names.inspect}" unless index
+        unless %w[present missing eq ne gt ge lt le].include?(op)
+          raise ParameterException, "where[#{i}] unknown predicate operation #{op.inspect}; use present, missing, eq, ne, gt, ge, lt or le"
+        end
         expected = p['value']
         if %w[gt ge lt le].include?(op)
           expected = numeric!(expected)

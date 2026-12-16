@@ -25,6 +25,18 @@ module Entity
       property_sources[name] = file && File.file?(file) ? [File.expand_path(file), line] : nil
     end
 
+    # Optional scientific documentation for the native property interface.
+    # Keep descriptions separate from block signatures and dispatch.
+    def property_descriptions
+      @property_descriptions ||= {}
+    end
+
+    def describe_property(name, description)
+      key = properties.keys.find { |property| property.to_s == name.to_s }
+      raise ParameterException, "Unknown property #{name.inspect}" unless key
+      property_descriptions[key] = description.to_s
+    end
+
     def self.persist(name, obj, type, options, &block)
       return yield unless options[:persist]
       if (type == :annotation || type == :annotations) && options[:annotation_repo]
@@ -73,6 +85,7 @@ module Entity
 
       properties[name] = block.parameters
       record_property_source(name, block)
+      property_descriptions.delete(name)
 
       entity_class = self
       if type == :multiple
