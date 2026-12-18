@@ -204,10 +204,42 @@ class Step
 
   def self.encode_exception(e)
     begin
+      if ProcessFailed === e
+        fields = {pid: e.pid, msg: e.msg}
+        fields[:concurrent_stream] = e.concurrent_stream if e.respond_to?(:concurrent_stream)
+        fields[:timeout] = e.timeout if e.respond_to?(:timeout)
+        fields[:command] = e.command if e.respond_to?(:command)
+        return e.as_json.merge(fields).to_json
+      end
       return e.to_json
     rescue JSON::GeneratorError
       "'Exception not serializable to JSON'"
     end
+  end
+
+  # JSON's default Exception.json_create calls new(message). ProcessFailed
+  # constructors take a PID first. Older records contain only message + trace.
+  def self.decode_exception(encoded)
+    data = JSON.parse(encoded)
+    if Hash === data
+      kinds = [ProcessFailed, ConcurrentStreamProcessFailed]
+      kinds << CMD::Timeout if defined?(CMD::Timeout)
+      klass = kinds.find { |k| k.name == data[JSON.create_id] }
+      if klass
+        error = klass.allocate
+        Exception.instance_method(:initialize).bind(error).call(data['m'])
+        error.set_backtrace(data['b'])
+        error.pid = data['pid']
+        error.msg = data['msg']
+        error.concurrent_stream = data['concurrent_stream'] if error.respond_to?(:concurrent_stream=)
+        if error.respond_to?(:timeout)
+          error.instance_variable_set(:@command, data['command'])
+          error.instance_variable_set(:@timeout, data['timeout'])
+        end
+        return error
+      end
+    end
+    JSON.parse(encoded, create_additions: true)
   end
 
   def exception
@@ -215,7 +247,7 @@ class Step
     begin
       if String === info[:exception]
         begin
-          JSON.parse(info[:exception], create_additions: true)
+          Step.decode_exception(info[:exception])
         rescue
           JSON.parse(info[:exception])
         end

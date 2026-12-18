@@ -248,39 +248,43 @@ class Step
     rescue Exception => e
       begin
         begin
-          exception_encoded = Step.encode_exception e
-          merge_info :status => :error, :exception => exception_encoded, :end => Time.now, :backtrace => e.backtrace, :message => "#{e.class}: #{e.message}"
-        rescue Exception => e
-          exception_encoded = Step.encode_exception e
-          merge_info :status => :error, :exception => exception_encoded, :end => Time.now, :backtrace => e.backtrace, :message => "#{e.class}: #{e.message}"
+          merge_info :status => :error, :exception => Step.encode_exception(e), :end => Time.now,
+                     :backtrace => e.backtrace, :message => "#{e.class}: #{e.message}"
+        rescue StandardError => metadata_error
+          Log.exception metadata_error
         end
-
         abort_dependencies
       ensure
         raise e
       end
     ensure
-      if ! (error? || aborted?)
+      unless e || error? || aborted?
         if @result && streaming?
-          ConcurrentStream.setup(@result) do
-            merge_info :status => :done, :end => Time.now
-          end
-
-          @result.abort_callback = proc do |exception|
-            Open.rm self.path
-            if exception.nil? || Aborted === exception || Interrupt === exception
-              merge_info :status => :aborted, :end => Time.now
-            else
-              begin
-                merge_info :status => :error, :exception => exception, :end => Time.now
-              rescue Exception
-                Log.exception $!
+          # A short producer can fail before the stream is returned to us.
+          # Register after logging, so :streaming cannot overwrite :error.
+          result = @result
+          log :streaming
+          reported = false
+          report_lock = Mutex.new
+          report_failure = proc do |exception|
+            report_lock.synchronize do
+              next if reported
+              reported = true
+              if exception.nil? || Aborted === exception || Interrupt === exception
+                merge_info :status => :aborted, :end => Time.now
+              else
+                merge_info :status => :error, :exception => Step.encode_exception(exception),
+                           :backtrace => exception.backtrace, :end => Time.now,
+                           :message => "#{exception.class}: #{exception.message}"
               end
             end
+          rescue StandardError => metadata_error
+            Log.exception metadata_error
           end
-
-
-          log :streaming
+          ConcurrentStream.setup(result, abort_callback: report_failure) do
+            merge_info :status => :done, :end => Time.now
+          end
+          report_failure.call(result.stream_exception) if result.aborted?
         else
           merge_info :status => :done, :end => Time.now
         end
@@ -355,9 +359,18 @@ class Step
     threads.each do |t|
       begin
         t.join
-      rescue Exception
-        threads.compact.each{|t| t.raise(Aborted); t.join }
-        raise $!
+      rescue Exception => primary
+        # Signal every consumer before waiting. A sibling may need the
+        # remaining readers to stop before its join can finish.
+        threads.each { |other| other.raise(Aborted) if other.alive? }
+        threads.each do |other|
+          begin
+            other.join
+          rescue Exception => secondary
+            Log.low secondary.message unless secondary.equal?(primary) || Aborted === secondary
+          end
+        end
+        raise primary
       end
     end
   end

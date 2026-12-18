@@ -411,4 +411,5 @@ Two traps worth knowing before you call these:
 - [Concurrency probes](../../research/concurrency-probes.md)
 - [TSV Internals](TSVInternals.md)
 - [Running Parallel Work](../user/RunningParallelWork.md)
+- [Streamed steps and shared dependencies](WorkflowEngine.md#streamed-steps)
 - [scout-essentials: Streaming Model](https://github.com/mikisvaz/scout-essentials/blob/main/doc/developer/StreamingModel.md)

@@ -105,11 +105,110 @@ When `.run` (or `.produce`, `.fork`) is called on a Step:
    keyword arguments are not supported. Dependency results never arrive
    as positional arguments; `input[...]` is not an accessor in this
    context.
-5. **Result persistence**: The result is saved to the Step's path
-   (streamed results are written in a background thread;
-   `workflow/step.rb:265`).
+5. **Result persistence**. The result is saved to the Step's path.
+   [Streamed steps](#streamed-steps) can supply readers during the save.
 6. **Provenance**: Status, timestamps, PID, and exception details are
    written to the `.info` sidecar file.
+
+### Streamed steps
+
+A task can return an IO while its producer is still working. A dependent
+task can process the first rows immediately. The workflow still needs to
+establish whether the producer succeeded and whether the result reached its
+persistent path. For pipe mechanics see the
+[Scout Essentials streaming model](https://github.com/mikisvaz/scout-essentials/blob/main/doc/developer/StreamingModel.md).
+
+#### Follow one shared dependency
+
+Suppose a report depends on two tasks, Counts and Summary, that both read
+Rows. Solid arrows show the data paths. Dotted arrows show waits at the end
+of consumption.
+
+```mermaid
+flowchart TD
+    Rows -->|returns IO| Splitter
+    Splitter -->|main pipe| Saver
+    Splitter -->|first copy| Counts
+    Splitter -->|second copy| Summary
+    Counts -.->|joins| Saver
+    Summary -.->|joins| Saver
+    Counts --> Report
+    Summary --> Report
+```
+
+1. [Step#prepare_dependencies](../../lib/scout/workflow/step/dependencies.rb)
+   counts uses of shared dependencies in the graph it prepares. In this
+   example it sets `Rows.tee_copies` to two. The saver needs a third pipe.
+2. [Step#run](../../lib/scout/workflow/step.rb) executes the task inside
+   `Persist.persist`. For a streaming IO, Persist returns the first consumer
+   copy and links the next one through `next`. The saver writes the main
+   pipe to disk in parallel.
+3. `Step#stream` takes the current copy and advances the available list
+   under synchronization. Each call consumes a slot. Keep the reader you
+   took and finish that reader. Taking a second copy to join the first can
+   deprive another task of its input.
+4. `Step#consume_all_streams` starts readers for the remaining copies before
+   waiting for them. This ordering matters because the splitter writes
+   each block to every branch. Waiting for Counts before draining Summary
+   can stall all three pipes once Summary's buffer fills.
+5. The main pipe's completion callback closes the other writers. The
+   consumer copies also join the saver. A reader can see EOF while the
+   saver is still moving the file. The saver owns the persistence lock
+   through publication and releases it in cleanup.
+
+An IO returned with streaming disabled (`run(false)` or
+`SCOUT_NO_STREAM=true`) is materialized by `Open.sensible_write` inside the
+task's persistence block. `run(:no_load)` can still use the streaming path
+and drain the copies. A task returning nil after writing `tmp_path` takes
+the file promotion path. An exception raised inside the task before it
+returns an IO never reaches the result splitter.
+
+#### Completion and cancellation
+
+```mermaid
+flowchart TD
+    Running -->|returns reader| Streaming
+    Running -->|raises during execution| Error
+    Streaming -->|successful completion callback| Done
+    Streaming -->|abort with failure| Error
+    Streaming -->|cancel or interrupt| Aborted
+```
+
+These are the relevant outcomes for a streamed result. The complete job
+lifecycle also includes scheduling and setup. `done?` checks for the result
+path and caches a positive answer. `streaming?` can remain true for a
+reader already handed out. To diagnose a failure, inspect the saved status
+and exception and follow the join of the actual reader.
+
+A short producer can fail before `Step#run` receives the first copy.
+The step logs `streaming` before installing its callbacks, then checks
+whether the returned reader has already aborted. The callback and this
+late check share a guard so they report the failure once. Cancellation
+without a reason, `Aborted` and `Interrupt` record an aborted step. Other
+exceptions record an error with the encoded exception and backtrace.
+
+If a reader fails during `consume_all_streams`, the step signals all
+remaining live consumers before joining them. A sibling unwinding after
+cancellation can raise too. Preserve the error that initiated cleanup.
+`Step#join` can surface a live consumer failure while draining or a saved
+exception after waiting. Several failing ancestors can reflect one failed
+producer.
+
+#### Regression checks
+
+- Exercise a shared dependency with enough output to fill a pipe. Drain
+  each claimed reader concurrently and check the bytes received by each.
+- Fail a producer immediately and after partial output. Use an external
+  timeout to expose a blocked reader. Check that the job reports an error,
+  a new Step loaded from the path recovers the failure and the failed
+  producer left no successful result.
+- Test cancellation separately from computational failure. Check that the
+  same cache key can be acquired again. A lock refresher can stay alive
+  while the owning computation makes no progress.
+
+See [stream failure tests](../../test/scout/workflow/test_stream_failures.rb),
+[Step tests](../../test/scout/workflow/test_step.rb) and
+[dependency handling](../../lib/scout/workflow/step/dependencies.rb).
 
 ### Path convention
 
@@ -218,21 +317,15 @@ Step status is stored in the `.info` file and read back with `status`
 - `:start` — when execution of the block starts (`step.rb:220`).
 - `:done`, `:error`, `:aborted` — terminal states
   (`step.rb:252-285`).
-
-Transitions:
-
-```
-waiting → setup → start → done
-                  ↘ error
-                  ↘ aborted
-```
+- `:streaming` — the task returned a live stream. See
+  [completion and cancellation](#completion-and-cancellation) for the
+  transition to a terminal state.
 
 The forked child writes one additional status, `:queue`
 (`reset_info status: :queue, pid: Process.pid unless present?`,
 `step.rb:296`); there is no `cleaning` status.
 
-A step with **no `.info` file at all** reports `status == ""` (empty
-string), not `waiting`: most predicates are then false (`waiting?`,
+A step with **no `.info` file at all** has no recorded status: most predicates are then false (`waiting?`,
 `started?`, `done?`, `dirty?`, `error?`, `aborted?`) while `updated?` is
 true and `running?` is `nil`. `clean` returns a step to exactly this
 state.
@@ -243,7 +336,7 @@ Predicates (`step/status.rb`, `step/info.rb`):
 - `running?` — not done-with-`:done` and the recorded PID is alive
   (`info.rb:201`). An errored step whose PID is still alive reports both
   `error? == true` and `running? == true`.
-- `streaming?` — result is an IO/stream not yet consumed (`step.rb:316`).
+- `streaming?` — a reader has been taken or the result is an IO or StringIO.
 - `done?` — the result file exists (`step.rb:312`), regardless of status.
 - `dirty?` — done but not `updated?`.
 - `error?`, `aborted?` — status checks.
@@ -300,25 +393,29 @@ Engine behavior driven by `recoverable_error?`:
 | Local deployment (`deployment/local.rb:80-97`) | Recoverable error → `job.clean` plus one retry (`raise TryAgain`), then `failed_jobs`; non-recoverable → `failed_jobs` immediately. `local.rb:186` re-raises non-recoverable top-level errors after `NoWork`. |
 | Entity properties (`workflow/entity.rb:83-90`) | Recoverable → `job.clean` and re-run; non-recoverable → `raise job.exception`. |
 
-The exception class survives persistence:
+### Recovering a saved failure
 
-- Error paths store `Step.encode_exception(e)` — `e.to_json`, which
-  embeds `json_class` (`step/info.rb:205-207`; written at
-  `step.rb:198,251-256`) — and `Step#exception`
-  (`step/info.rb:209-215`) revives it with
-  `JSON.parse(..., create_additions: true)`, so `recoverable_error?`
-  sees the original class in a fresh process. The marshal-replacement
-  branch below is therefore almost never taken on current Scout, since
-  the default serializer is JSON (`step/info.rb:6`), not Marshal.
-- If revival fails (class no longer resolvable), `Step#exception`
-  returns a plain `Exception` built from the recorded messages
-  (`step/info.rb:218-224`); such an error then reads as recoverable even
-  though the original was a `ScoutException`.
-- When a raw `Exception` object is merged into the info (streaming abort
-  callback, `step.rb:269-275`) and cannot be `Marshal.dump`-ed,
-  `merge_info` replaces it with a fresh `ScoutException` (or plain
-  `Exception`) carrying the same message and backtrace
-  (`step/info.rb:117-129`) — the marker is preserved on purpose.
+[Step.encode_exception and Step.decode_exception](../../lib/scout/workflow/step/info.rb)
+connect live failures to later inspection of `.info`. Both execution errors
+and stream failures use this path. The class matters because it influences
+whether the job is retried.
+
+Ordinary exceptions use Ruby's JSON additions. The generic decoder calls
+`new(message)`. For `ProcessFailed`, the first argument is a PID. Passing
+the formatted message there would produce a second process prefix and a
+bogus PID. The decoder therefore restores `ProcessFailed`,
+`ConcurrentStreamProcessFailed` and, when loaded, `CMD::Timeout` from their
+saved messages and backtraces without calling their constructors.
+
+The record includes PID and diagnostic fields, plus the stream identifier
+or timeout details when available. Legacy records can retain the original
+message and trace even when their PID is unknown. A failed command's exit
+diagnostic does not reconstruct a Ruby exception from inside the child.
+
+If class reconstruction fails, `Step#exception` tries plain JSON, which
+can return a hash. If parsing also fails, it falls back to an exception
+built from the saved messages or a generic failure. Inspect the raw
+record when the recovered object does not have the expected class.
 
 Caveat — `scout clean` does not reproduce this classification
 (`scout_commands/system/clean:118-124`). It reads `exception =
